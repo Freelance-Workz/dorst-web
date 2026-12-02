@@ -117,10 +117,22 @@ export function middleware(request: NextRequest) {
 
 export const config = {
   matcher: [
-    /*
-     * Match all paths except static files and _next internals.
-     * The pathname checks in the function body handle the remaining exclusions.
-     */
-    '/((?!_next/static|_next/image|favicon.ico).*)',
+    {
+      /*
+       * Match all paths except static files and _next internals. The pathname checks in
+       * the function body handle the remaining exclusions.
+       */
+      source: '/((?!_next/static|_next/image|favicon.ico).*)',
+      /*
+       * Skip prefetch requests (<Link> prefetches), as in Next.js's CSP guide: they would
+       * each cost a server render and their response is not what the browser executes.
+       * The navigation that follows is not a prefetch, so it still gets the age gate
+       * and a nonce policy.
+       */
+      missing: [
+        { type: 'header', key: 'next-router-prefetch' },
+        { type: 'header', key: 'purpose', value: 'prefetch' },
+      ],
+    },
   ],
 }
