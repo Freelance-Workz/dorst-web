@@ -1,4 +1,5 @@
 import type { Metadata } from 'next'
+import { connection } from 'next/server'
 import { Analytics } from '@vercel/analytics/next'
 // Fonts are self-hosted (no build-time fetch from Google Fonts).
 import '@fontsource-variable/montserrat'
@@ -26,7 +27,13 @@ export const metadata: Metadata = {
   ...(isSandbox ? { robots: { index: false, follow: false } } : {}),
 }
 
-export default function RootLayout({ children }: { children: React.ReactNode }) {
+export default async function RootLayout({ children }: { children: React.ReactNode }) {
+  // The Content-Security-Policy carries a per-request nonce (middleware.ts). Next.js can
+  // only stamp that nonce on its scripts while rendering for a request, so no page may be
+  // prerendered: a prerendered page has no nonce and the browser would block every script.
+  // The GitHub Pages export has no middleware and no policy, and stays static.
+  if (process.env.NEXT_PUBLIC_STATIC_EXPORT !== '1') await connection()
+
   return (
     <html lang="bg">
       <body className={isSandbox ? 'pb-7' : undefined}>

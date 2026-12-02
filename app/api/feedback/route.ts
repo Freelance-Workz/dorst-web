@@ -2,8 +2,9 @@
 //
 // POST only: a report from the partner-portal widget, handed to pr-goblin's
 // intake, which files it as a GitHub issue. Requires the feedback cookie set
-// by /api/feedback/session (signed-in partners only). The reporter is signed
-// here from that cookie, so partner reports are trusted and labelled `goblin`.
+// by /api/feedback/session (signed-in partners only). The reporter is set here
+// from that cookie. Reports are filed `untrusted`, so a person reads them before
+// the coding agent may; PR_GOBLIN_AUTO_TRUST=1 signs them as trusted instead.
 //
 // Issues on this repo are PUBLIC: no screenshot, logs or referrer is sent, and
 // the partner is named only by an opaque ERP client id. See
@@ -19,6 +20,7 @@ import {
   readSession,
   reporterFor,
 } from '@/lib/feedback/goblin'
+import { readBodyCapped } from '@/lib/read-body-capped'
 import { envFromRecord, handleFeedbackRequest } from '@/vendor/pr-goblin/pr-goblin-intake.mjs'
 
 export const runtime = 'nodejs'
@@ -39,12 +41,13 @@ export async function POST(req: NextRequest) {
   const sentOrigin = req.headers.get('origin')
   if (sentOrigin && sentOrigin !== origin) return error('FORBIDDEN', 'Cross-origin report', 403)
 
-  if (Number(req.headers.get('content-length') ?? 0) > MAX_REPORT_BYTES) {
-    return error('TOO_LARGE', 'Report is too large', 413)
-  }
   if (!allowReport(clientId)) return error('RATE_LIMITED', 'Too many reports, try again in a few minutes', 429)
 
-  const prepared = prepareReport(await req.text(), reporterFor(clientId, config.trustSecret))
+  // Counted while reading, so a body sent without a Content-Length is capped too.
+  const raw = await readBodyCapped(req, MAX_REPORT_BYTES)
+  if (raw === null) return error('TOO_LARGE', 'Report is too large', 413)
+
+  const prepared = prepareReport(raw, reporterFor(clientId, config.trustSecret, config.autoTrust))
   if (!prepared.ok) return error(prepared.code, prepared.message, prepared.status)
 
   const env = envFromRecord({

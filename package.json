@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "next dev",
+    "dev": "next dev --hostname 127.0.0.1",
     "build": "next build",
     "build:pages": "GITHUB_PAGES=true GITHUB_REPOSITORY=${GITHUB_REPOSITORY:-your-user/dorst-web} next build",
     "start": "next start",
