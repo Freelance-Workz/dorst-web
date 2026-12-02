@@ -1,5 +1,6 @@
 import { isIP } from 'node:net'
 import { NextRequest, NextResponse } from 'next/server'
+import { shapeUpstreamReply, UPSTREAM_UNAVAILABLE } from '@/lib/b2c-order-reply'
 import { readBodyCapped } from '@/lib/read-body-capped'
 import { MINIMUM_CANS } from '@/lib/shop'
 
@@ -14,68 +15,6 @@ const IS_PRODUCTION_DEPLOY = process.env.VERCEL_ENV === 'production'
 
 const MAX_BODY_BYTES = 32 * 1024
 const UPSTREAM_TIMEOUT_MS = 15_000
-const MAX_ERROR_MESSAGE = 200
-
-const UPSTREAM_UNAVAILABLE = {
-  error: {
-    code: 'UPSTREAM',
-    message: 'Order service is temporarily unavailable. Please try again later.',
-  },
-}
-
-function field(value: unknown, max = 100): string | null {
-  if (typeof value === 'string') return value.slice(0, max)
-  if (typeof value === 'number' && Number.isFinite(value)) return String(value)
-  return null
-}
-
-/**
- * What the shop page may see of the ERP's reply. Only the fields the checkout uses
- * are copied, so anything else the ERP ever adds (validation details, internal
- * errors, stack traces, new fields) stays on the server.
- */
-function shapeUpstreamReply(status: number, raw: string): { status: number; body: unknown } {
-  let parsed: unknown = null
-  try {
-    parsed = JSON.parse(raw)
-  } catch {
-    // not JSON: treated as an upstream failure below
-  }
-  const reply =
-    parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : null
-
-  if (reply && status >= 200 && status < 300) {
-    return {
-      status,
-      body: {
-        order_id: field(reply.order_id),
-        order_number: field(reply.order_number),
-        confirmation_email_sent: reply.confirmation_email_sent === true,
-        nra_store_reg_number: field(reply.nra_store_reg_number),
-      },
-    }
-  }
-
-  const error =
-    reply && reply.error && typeof reply.error === 'object'
-      ? (reply.error as Record<string, unknown>)
-      : null
-  if (error && status >= 400 && status < 500) {
-    return {
-      status,
-      body: {
-        error: {
-          code: field(error.code, 60) ?? 'ERROR',
-          message: field(error.message, MAX_ERROR_MESSAGE) ?? 'The order could not be placed',
-        },
-      },
-    }
-  }
-
-  return { status: 502, body: UPSTREAM_UNAVAILABLE }
-}
 
 /** Shopper IP from platform-set headers; undefined unless it parses as an IP. */
 function getClientIp(req: NextRequest): string | undefined {
@@ -189,15 +128,20 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(UPSTREAM_UNAVAILABLE, { status: 502 })
   }
 
-  const shaped = shapeUpstreamReply(res.status, text)
+  const shaped = shapeUpstreamReply(res.status, text, res.headers.get('Retry-After'))
   if (shaped.status === 502) {
-    // Keep the detail for the server log; the shopper gets the generic message.
-    console.error(`[b2c/orders] unusable upstream reply (HTTP ${res.status}):`, text.slice(0, 500))
+    // Log the status and the ERP's request id only: the upstream body can carry
+    // customer data or internals and must not reach the logs. The shopper gets the
+    // generic message.
+    const requestId = (res.headers.get('x-request-id') ?? res.headers.get('x-vercel-id') ?? '')
+      .replace(/[^\w.:-]/g, '')
+      .slice(0, 100)
+    console.error(
+      `[b2c/orders] unusable upstream reply (HTTP ${res.status})${requestId ? ` request id ${requestId}` : ''}`
+    )
   }
-  // Retry-After is forwarded only as a small whole number of seconds.
-  const retryAfter = res.headers.get('Retry-After') ?? ''
   return NextResponse.json(shaped.body, {
     status: shaped.status,
-    headers: /^\d{1,5}$/.test(retryAfter) ? { 'Retry-After': retryAfter } : undefined,
+    headers: shaped.retryAfter ? { 'Retry-After': shaped.retryAfter } : undefined,
   })
 }

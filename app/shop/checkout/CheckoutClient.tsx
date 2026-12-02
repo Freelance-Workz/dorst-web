@@ -155,7 +155,14 @@ export function CheckoutClient() {
         return
       }
 
-      setOrderNumber(body?.order_number ?? body?.order_id ?? 'OK')
+      // A 2xx is a placed order only when the reply names it. Otherwise keep the cart
+      // and let the shopper retry instead of claiming success.
+      const reference = body?.order_number ?? body?.order_id
+      if (!reference) {
+        setFormError(t('submitFailed'))
+        return
+      }
+      setOrderNumber(String(reference))
       if (body?.nra_store_reg_number) setNra(String(body.nra_store_reg_number))
       clearCart()
     } catch (err) {
