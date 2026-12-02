@@ -13,7 +13,10 @@
 // This repo is PUBLIC, and so are its issues. A report therefore names the
 // partner only by an opaque id (`partner:<ERP client id>`), and never carries a
 // screenshot, captured console/network logs or the referrer. What the partner
-// types is published as-is.
+// types is published with emails, phone numbers, company numbers and tokens masked.
+//
+// What the partner types is also what the coding agent reads. A report is therefore
+// filed `untrusted` (held for a person) unless PR_GOBLIN_AUTO_TRUST=1.
 //
 // Plain TypeScript with no path aliases, so `node --test` can load it directly.
 
@@ -31,6 +34,12 @@ export interface GoblinConfig {
   githubRepo: string
   trustSecret: string
   erpBase: string
+  /**
+   * false (default): partner reports are filed `untrusted` and wait for a person to
+   * read them and remove that label before the coding agent may work on them.
+   * true (PR_GOBLIN_AUTO_TRUST=1): partner bug reports go straight to the agent.
+   */
+  autoTrust: boolean
 }
 
 /**
@@ -47,6 +56,7 @@ export function goblinConfig(env: Record<string, string | undefined> = process.e
     trustSecret,
     erpBase,
     githubRepo: env.PR_GOBLIN_GITHUB_REPO?.trim() || DEFAULT_GOBLIN_REPO,
+    autoTrust: env.PR_GOBLIN_AUTO_TRUST?.trim() === "1",
   }
 }
 
@@ -64,13 +74,20 @@ export function signLogin(login: string, secret: string): string {
 export interface Reporter {
   name: null
   login: string
-  proof: string
+  /** null: pr-goblin files the report as `untrusted`, held until a person approves it. */
+  proof: string | null
 }
 
-/** The partner as they appear on the (public) issue: an opaque ERP client id, no company name. */
-export function reporterFor(clientId: string, secret: string): Reporter {
+/**
+ * The partner as they appear on the (public) issue: an opaque ERP client id, no company name.
+ *
+ * What a partner types becomes instructions for a coding agent that holds a repository
+ * token, so by default the report is NOT signed and a person must read it first. Pass
+ * `trusted` (PR_GOBLIN_AUTO_TRUST=1) only if every partner account is trusted that far.
+ */
+export function reporterFor(clientId: string, secret: string, trusted = false): Reporter {
   const login = `partner:${clientId}`
-  return { name: null, login, proof: signLogin(login, secret) }
+  return { name: null, login, proof: trusted ? signLogin(login, secret) : null }
 }
 
 // ── Feedback session cookie ─────────────────────────────────────────────────
@@ -151,10 +168,43 @@ export type PreparedReport =
   | { ok: true; body: Record<string, unknown> }
   | { ok: false; status: number; code: string; message: string }
 
+// What a partner types is published on a public issue. These patterns take out the
+// things most likely to identify a person or open an account. They are a safety net,
+// not a guarantee: free text can still say anything.
+const REDACTIONS: Array<[RegExp, string]> = [
+  // Sign-in tokens (JWT, GitHub tokens) pasted from a console or an address bar.
+  [/\b(?:eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})/g, "[token]"],
+  [/[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g, "[email]"],
+  // International phone numbers written with separators (+359 88 123 4567).
+  [/(?:\+|\b00)\d[\d ()-]{7,}\d/g, "[phone]"],
+  // ЕИК (9 or 13 digits), VAT numbers and phone numbers written as one run of digits.
+  [/\b(?:BG)?\d{9,13}\b/g, "[number]"],
+]
+
+export function redactPersonalData(text: string): string {
+  return REDACTIONS.reduce((out, [pattern, label]) => out.replace(pattern, label), text)
+}
+
+/** The fields of a report that hold what the partner typed. */
+const FREE_TEXT_FIELDS = ["description", "expectedBehavior", "stepsToReproduce", "problemStatement", "bugCategory"] as const
+
+/** Page address without its query string or fragment (they can carry ЕИК or tokens). */
+function pageAddress(url: unknown): unknown {
+  if (typeof url !== "string") return url
+  try {
+    const parsed = new URL(url)
+    return parsed.origin + parsed.pathname
+  } catch {
+    return url.split(/[?#]/)[0]
+  }
+}
+
 /**
  * Parses a raw report and makes it safe for a public issue: the reporter is
- * always the session's partner (signed here, never trusted from the page), and
- * the screenshot, captured logs and referrer are dropped.
+ * always the session's partner (set here, never trusted from the page), the
+ * screenshot, captured logs and referrer are dropped, the page address loses its
+ * query string, and emails, phone numbers, company numbers and tokens are masked
+ * in what the partner typed.
  */
 export function prepareReport(raw: string, reporter: Reporter): PreparedReport {
   if (raw.length > MAX_REPORT_BYTES) {
@@ -169,10 +219,19 @@ export function prepareReport(raw: string, reporter: Reporter): PreparedReport {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     return { ok: false, status: 400, code: "INVALID_BODY", message: "Invalid report" }
   }
-  const report = body as Record<string, unknown>
+  const report = { ...(body as Record<string, unknown>) }
+  for (const key of FREE_TEXT_FIELDS) {
+    const value = report[key]
+    if (typeof value === "string") report[key] = redactPersonalData(value)
+  }
   const context =
     report.context && typeof report.context === "object" && !Array.isArray(report.context)
-      ? { ...(report.context as Record<string, unknown>), logs: [], referrer: null }
+      ? {
+          ...(report.context as Record<string, unknown>),
+          url: pageAddress((report.context as Record<string, unknown>).url),
+          logs: [],
+          referrer: null,
+        }
       : report.context
   return { ok: true, body: { ...report, context, user: reporter, screenshot: null } }
 }
@@ -183,7 +242,15 @@ export function prepareReport(raw: string, reporter: Reporter): PreparedReport {
 
 const WINDOW_MS = 10 * 60 * 1000
 const MAX_PER_WINDOW = 5
+const MAX_TRACKED_PARTNERS = 1000
 const recent = new Map<string, number[]>()
+
+/** Forget partners whose reports have all aged out of the window. */
+function pruneExpired(nowMs: number): void {
+  for (const [id, times] of recent) {
+    if (times.every((t) => nowMs - t >= WINDOW_MS)) recent.delete(id)
+  }
+}
 
 export function allowReport(clientId: string, nowMs = Date.now()): boolean {
   const kept = (recent.get(clientId) ?? []).filter((t) => nowMs - t < WINDOW_MS)
@@ -191,8 +258,13 @@ export function allowReport(clientId: string, nowMs = Date.now()): boolean {
     recent.set(clientId, kept)
     return false
   }
+  if (!recent.has(clientId) && recent.size >= MAX_TRACKED_PARTNERS) {
+    pruneExpired(nowMs)
+    // Still full of partners inside their window: turn the newcomer away for now. The
+    // map is never emptied to make room, which would hand everyone a fresh allowance.
+    if (recent.size >= MAX_TRACKED_PARTNERS) return false
+  }
   kept.push(nowMs)
   recent.set(clientId, kept)
-  if (recent.size > 1000) recent.clear()
   return true
 }

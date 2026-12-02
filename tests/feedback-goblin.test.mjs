@@ -15,6 +15,7 @@ import {
   partnerClientId,
   prepareReport,
   readSession,
+  redactPersonalData,
   reporterFor,
   sessionCookie,
   signLogin,
@@ -77,13 +78,26 @@ describe('goblinConfig', () => {
       trustSecret: 's',
       erpBase: 'https://erp.example',
       githubRepo: DEFAULT_GOBLIN_REPO,
+      autoTrust: false,
     })
+  })
+
+  it('auto-trusts partner reports only when PR_GOBLIN_AUTO_TRUST is exactly 1', () => {
+    const full = { PR_GOBLIN_GITHUB_TOKEN: 't', PR_GOBLIN_TRUST_SECRET: 's', NEXT_PUBLIC_ERP_API_URL: 'https://erp.example/' }
+    assert.equal(goblinConfig({ ...full, PR_GOBLIN_AUTO_TRUST: '1' }).autoTrust, true)
+    for (const value of ['', '0', 'true', 'yes']) {
+      assert.equal(goblinConfig({ ...full, PR_GOBLIN_AUTO_TRUST: value }).autoTrust, false, value)
+    }
   })
 })
 
 describe('reporter', () => {
-  it('names the partner only by client id, signed the way pr-goblin checks it', async () => {
-    const r = reporterFor(CLIENT, SECRET)
+  it('names the partner only by client id and is not signed by default', () => {
+    assert.deepEqual(reporterFor(CLIENT, SECRET), { name: null, login: `partner:${CLIENT}`, proof: null })
+  })
+
+  it('when trusted, is signed the way pr-goblin checks it', async () => {
+    const r = reporterFor(CLIENT, SECRET, true)
     assert.deepEqual(r, { name: null, login: `partner:${CLIENT}`, proof: signLogin(`partner:${CLIENT}`, SECRET) })
     assert.equal(r.proof, await signReporter(r.login, SECRET))
   })
@@ -159,6 +173,28 @@ describe('prepareReport', () => {
     assert.equal(prepareReport('[]', r).status, 400)
     assert.equal(prepareReport('x'.repeat(MAX_REPORT_BYTES + 1), r).status, 413)
   })
+
+  it('masks personal data in what the partner typed and drops the page query string', () => {
+    const jwt = `eyJhbGciOiJIUzI1NiJ9.${'a'.repeat(24)}.${'b'.repeat(24)}`
+    const typed = report({
+      description: `Login fails for ivan.petrov@bar-example.bg, call +359 88 123 4567 or 0881234567`,
+      expectedBehavior: `ЕИК 123456789 should sign in. Token ${jwt}`,
+      stepsToReproduce: 'Order ORD-000123 on 2026-11-12 at 10:00, 24 cans',
+      context: { ...report().context, url: 'https://dorst.top/partners/?login=1&eik=123456789#token=abc' },
+    })
+    const out = prepareReport(JSON.stringify(typed), reporterFor(CLIENT, SECRET))
+    assert.ok(out.ok)
+    assert.equal(out.body.description, 'Login fails for [email], call [phone] or [number]')
+    assert.equal(out.body.expectedBehavior, 'ЕИК [number] should sign in. Token [token]')
+    // Order numbers, dates and quantities are what make a report useful: left alone.
+    assert.equal(out.body.stepsToReproduce, 'Order ORD-000123 on 2026-11-12 at 10:00, 24 cans')
+    assert.equal(out.body.context.url, 'https://dorst.top/partners/')
+  })
+
+  it('redactPersonalData leaves ordinary text untouched', () => {
+    const plain = 'The Confirm order button does nothing after I pick 3 kegs (30L) for 2026-11-20.'
+    assert.equal(redactPersonalData(plain), plain)
+  })
 })
 
 describe('allowReport', () => {
@@ -167,6 +203,22 @@ describe('allowReport', () => {
     for (let i = 0; i < 5; i++) assert.ok(allowReport(id, 1000 + i))
     assert.equal(allowReport(id, 2000), false)
     assert.ok(allowReport(id, 1000 + 10 * 60 * 1000))
+  })
+
+  it('keeps a partner blocked when many other partners report', () => {
+    const now = 5_000_000
+    const id = 'ratelimit-flood-victim'
+    for (let i = 0; i < 5; i++) assert.ok(allowReport(id, now + i))
+    assert.equal(allowReport(id, now + 10), false)
+    // More partners than the limiter tracks. It used to forget everyone at this point.
+    const accepted = []
+    for (let i = 0; i < 1500; i++) accepted.push(allowReport(`ratelimit-flood-${i}`, now + 20))
+    assert.equal(allowReport(id, now + 30), false)
+    // Once it is full of live entries it turns newcomers away instead of making room.
+    assert.equal(accepted[0], true)
+    assert.equal(accepted[1499], false)
+    // When those entries age out, a newcomer is accepted again.
+    assert.ok(allowReport('ratelimit-flood-later', now + 20 + 10 * 60 * 1000))
   })
 })
 
@@ -185,9 +237,22 @@ describe('partner report through the vendored intake', () => {
     )
   }
 
-  it('becomes a trusted goblin issue with no company name, logs, referrer or screenshot', async () => {
+  it('by default is filed untrusted, so the runner holds it until a person approves it', async () => {
     const calls = stubGitHub()
     const prepared = prepareReport(JSON.stringify(report()), reporterFor(CLIENT, SECRET))
+    assert.ok(prepared.ok)
+    const res = await post(prepared.body)
+
+    assert.equal(res.status, 201)
+    assert.equal((await res.json()).trusted, false)
+    const issue = calls.find((c) => c.method === 'POST' && c.url.endsWith('/repos/o/r/issues'))
+    assert.ok(issue.body.labels.includes('untrusted'))
+    assert.ok(issue.body.body.includes(`partner:${CLIENT}`))
+  })
+
+  it('with auto-trust becomes a trusted goblin issue with no company name, logs, referrer or screenshot', async () => {
+    const calls = stubGitHub()
+    const prepared = prepareReport(JSON.stringify(report()), reporterFor(CLIENT, SECRET, true))
     assert.ok(prepared.ok)
     const res = await post(prepared.body)
 
@@ -199,7 +264,7 @@ describe('partner report through the vendored intake', () => {
     const text = issue.body.body
     assert.ok(text.includes(`partner:${CLIENT}`))
     assert.ok(text.includes('Order button does nothing'))
-    for (const leak of ['Acme', 'someone@else.example', 'eik=123456789', '/api/partner/orders', reporterFor(CLIENT, SECRET).proof]) {
+    for (const leak of ['Acme', 'someone@else.example', 'eik=123456789', '/api/partner/orders', reporterFor(CLIENT, SECRET, true).proof]) {
       assert.ok(!text.includes(leak), `issue body leaks ${leak}`)
     }
     assert.ok(!calls.some((c) => c.method === 'PUT' || c.url.includes('bug-report-screenshots')))

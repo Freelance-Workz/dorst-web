@@ -203,7 +203,7 @@ export function B2BPortalClient() {
     setLoading(true)
     try {
       const session = await partnerLogin(eikInput.trim(), passwordInput)
-      setPartnerSession(session.access_token, session.refresh_token)
+      setPartnerSession(session.access_token)
       setLoggedIn(true)
       setCompanyName(session.client.name)
       await bootstrapSession()

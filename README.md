@@ -23,7 +23,14 @@ Production env on Vercel must include:
 
 ```env
 NEXT_PUBLIC_ERP_API_URL=https://app.dorst.top
+B2C_PROXY_SECRET=<32+ random characters, the same value as on the ERP project>
 ```
+
+Checkout refuses orders on Production (`500 CONFIG`) until `B2C_PROXY_SECRET` is set here and on the ERP.
+
+### Security headers
+
+`next.config.mjs` sends the fixed security headers on every response. `middleware.ts` adds the Content-Security-Policy, which carries a per-request nonce; because of that nonce every page is rendered per request (`app/layout.tsx`), not prerendered. Do not add security headers to `vercel.json`. After changing either file, check a Preview deployment: `curl -I https://<preview>/partners/` must show one `content-security-policy` header containing `'nonce-`, and the age gate, `/shop/checkout` (captcha) and `/partners` must still work in a browser.
 
 Partner portal lives at **https://dorst.top/partners/** and calls the ERP at `app.dorst.top`.
 

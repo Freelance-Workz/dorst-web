@@ -1,7 +1,8 @@
 const ERP_BASE = process.env.NEXT_PUBLIC_ERP_API_URL?.replace(/\/$/, "") ?? "";
 
 const TOKEN_KEY = "dorst-partner-token";
-const REFRESH_KEY = "dorst-partner-refresh";
+/** No longer written. Removed on sign-in and sign-out to clear copies left by older builds. */
+const LEGACY_REFRESH_KEY = "dorst-partner-refresh";
 
 export type PartnerProduct = {
   id: string;
@@ -38,14 +39,18 @@ export function getPartnerToken(): string | null {
   return sessionStorage.getItem(TOKEN_KEY);
 }
 
-export function setPartnerSession(accessToken: string, refreshToken?: string) {
+/**
+ * Keeps only the short-lived access token. The portal never uses the refresh token,
+ * and a long-lived credential must not sit where any script on the page can read it.
+ */
+export function setPartnerSession(accessToken: string) {
   sessionStorage.setItem(TOKEN_KEY, accessToken);
-  if (refreshToken) sessionStorage.setItem(REFRESH_KEY, refreshToken);
+  sessionStorage.removeItem(LEGACY_REFRESH_KEY);
 }
 
 export function clearPartnerSession() {
   sessionStorage.removeItem(TOKEN_KEY);
-  sessionStorage.removeItem(REFRESH_KEY);
+  sessionStorage.removeItem(LEGACY_REFRESH_KEY);
 }
 
 async function partnerFetch<T>(
